@@ -1,9 +1,9 @@
 replicaCount: 1
 
 image:
-  repository: ghcr.io/your-org/commerce-inventory
+  repository: ghcr.io/cristianvargasc/commerce-inventory
   pullPolicy: IfNotPresent
-  tag: latest
+  tag: 530d9b9384ddae78223a140398c626846da05f96
 
 service:
   type: ClusterIP
