@@ -1,0 +1,52 @@
+services:
+  rabbitmq:
+    image: rabbitmq:4-management
+    environment:
+      RABBITMQ_DEFAULT_USER: commerce
+      RABBITMQ_DEFAULT_PASS: local-dev-only
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  orders:
+    build:
+      context: .
+      dockerfile: Dockerfile.orders
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development
+      EventBus__Provider: RabbitMQ
+      EventBus__RabbitMqConnectionString: amqp://commerce:local-dev-only@rabbitmq:5672
+      ConnectionStrings__Orders: Data Source=/data/orders.db
+    ports:
+      - "8081:8080"
+    volumes:
+      - orders-data:/data
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
+  inventory:
+    build:
+      context: .
+      dockerfile: Dockerfile.inventory
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development
+      EventBus__Provider: RabbitMQ
+      EventBus__RabbitMqConnectionString: amqp://commerce:local-dev-only@rabbitmq:5672
+      ConnectionStrings__Inventory: Data Source=/data/inventory.db
+    ports:
+      - "8082:8080"
+    volumes:
+      - inventory-data:/data
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
+volumes:
+  orders-data:
+  inventory-data:

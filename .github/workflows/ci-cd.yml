@@ -1,0 +1,88 @@
+name: CI and GitOps delivery
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "Dockerfile.orders"
+      - "Dockerfile.inventory"
+      - "CommercePlatform.sln"
+      - ".github/workflows/ci-cd.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
+      - run: dotnet build CommercePlatform.sln --configuration Release
+      - run: dotnet test CommercePlatform.sln --configuration Release
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.17.3
+      - run: helm lint charts/orders charts/inventory
+
+  publish:
+    needs: verify
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - service: orders
+            dockerfile: Dockerfile.orders
+          - service: inventory
+            dockerfile: Dockerfile.inventory
+    steps:
+      - uses: actions/checkout@v4
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/commerce-${{ matrix.service }}:${{ github.sha }}
+
+  update-gitops:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Update Helm image tags
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+          IMAGE_OWNER: ${{ github.repository_owner }}
+        run: |
+          owner="$(printf '%s' "$IMAGE_OWNER" | tr '[:upper:]' '[:lower:]')"
+          for service in orders inventory; do
+            sed -i "s|^  repository:.*|  repository: ghcr.io/${owner}/commerce-${service}|" "charts/${service}/values.yaml"
+            sed -i "s|^  tag:.*|  tag: ${IMAGE_TAG}|" "charts/${service}/values.yaml"
+          done
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add charts/orders/values.yaml charts/inventory/values.yaml
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(gitops): deploy ${IMAGE_TAG}"
+            git push
+          fi

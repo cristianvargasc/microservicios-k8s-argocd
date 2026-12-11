@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>CommercePlatform - Guia tecnica de desarrollo y despliegue</title>
+<style>
+@page { size: A4; margin: 18mm 19mm 19mm 19mm; }
+body { font-family: Arial, sans-serif; font-size: 9.5pt; line-height: 1.38; color: #233247; }
+h1 { color: #123766; font-size: 23pt; margin-top: 20pt; border-bottom: 2px solid #21a6a1; padding-bottom: 5pt; }
+h2 { color: #125c78; font-size: 15pt; margin-top: 17pt; }
+h3 { color: #123766; font-size: 11pt; margin-top: 12pt; }
+p { margin: 5pt 0 7pt; }
+li { margin: 3pt 0; }
+table { border-collapse: collapse; width: 100%; margin: 8pt 0 12pt; font-size: 8.5pt; }
+th { background: #123766; color: white; text-align: left; }
+th, td { border: 1px solid #cbd6e2; padding: 5pt 6pt; vertical-align: top; }
+tr:nth-child(even) td { background: #f2f6fa; }
+pre { background: #f1f4f8; border: 1px solid #d6e0ea; padding: 8pt; font-family: Consolas, monospace; font-size: 8pt; line-height: 1.25; white-space: pre-wrap; word-wrap: break-word; }
+code { font-family: Consolas, monospace; color: #124e6a; font-size: 9pt; }
+.cover { height: 245mm; display: flex; flex-direction: column; justify-content: center; page-break-after: always; }
+.eyebrow { color: #118786; font-weight: bold; text-transform: uppercase; letter-spacing: 2px; font-size: 11pt; }
+.cover h1 { font-size: 34pt; border: 0; margin: 12pt 0; }
+.subtitle { font-size: 17pt; color: #465a72; }
+.callout { border-left: 4px solid #e4a126; background: #fff8e9; padding: 8pt 10pt; margin: 10pt 0; }
+.ok { border-left: 4px solid #21a06b; background: #eef9f3; padding: 8pt 10pt; margin: 10pt 0; }
+.diagram { background: #edf4fa; border: 1px solid #bed0e1; padding: 9pt; font-family: Consolas, monospace; font-size: 8.5pt; white-space: pre-wrap; }
+.small { font-size: 8pt; color: #627186; }
+.page-break { page-break-before: always; }
+a { color: #12658a; text-decoration: none; }
+ul, ol { padding-left: 22pt; }
+</style>
+</head>
+<body>
+<section class="cover">
+  <div class="eyebrow">Guia tecnica para desarrolladores</div>
+  <h1>CommercePlatform</h1>
+  <div class="subtitle">Pedidos e inventario con microservicios .NET</div>
+  <p>Arquitectura hexagonal | Eventos y outbox | Docker | Kubernetes | Helm | Argo CD | CI/CD</p>
+  <br>
+  <p><strong>Proposito</strong></p>
+  <p>Explicar el caso de uso, la arquitectura, los brokers configurados, los pasos para ejecutar y probar localmente y la configuracion pendiente para llevar la solucion a un cluster o nube.</p>
+  <br>
+  <p><strong>Estado de esta entrega</strong></p>
+  <p>Codigo compilado con Visual Studio 2022 17.14; 5 pruebas automatizadas aprobadas; charts Helm validados. El despliegue en un cluster y la integracion real con un broker administrado requieren la configuracion y los recursos externos descritos en esta guia.</p>
+  <p class="small">Documento generado el 3 de diciembre de 2026. Guia alineada con los archivos del repositorio CommercePlatform.</p>
+</section>
+
+<h1>1. Resumen y alcance</h1>
+<p>La actividad academica pide un microservicio desplegable con Docker, Kubernetes, Helm, Argo CD y un pipeline de CI/CD disparado por commits. Para demostrar esos conceptos con un flujo funcional, se implementaron dos servicios pequenos que colaboran de forma asincrona.</p>
+<table>
+<tr><th>Componente</th><th>Responsabilidad</th><th>Puerto HTTP local</th></tr>
+<tr><td>Orders</td><td>Recibe pedidos, guarda su estado y lo consulta.</td><td>8081</td></tr>
+<tr><td>Inventory</td><td>Consulta existencias y reserva unidades para pedidos.</td><td>8082</td></tr>
+<tr><td>Broker</td><td>Transporta los eventos entre servicios; RabbitMQ por defecto local.</td><td>5672; panel 15672</td></tr>
+</table>
+<p>Los dos servicios y sus bases de datos son independientes. No se hacen llamadas HTTP sincrónicas entre servicios para completar el pedido: la comunicacion de negocio usa eventos.</p>
+
+<h1>2. Caso de uso: confirmar pedidos contra inventario</h1>
+<h2>Flujo de negocio</h2>
+<ol>
+<li>Un cliente envia un pedido con identificador de producto y cantidad.</li>
+<li>Orders valida el producto/cantidad y guarda el pedido con estado <code>PendingInventory</code>.</li>
+<li>En una misma transaccion local, Orders guarda un evento pendiente en su outbox. Un worker publica <code>commerce.order-placed</code>.</li>
+<li>Inventory consume el evento, comprueba el stock y reserva la cantidad si alcanza.</li>
+<li>Inventory guarda la reserva y el evento de resultado en su propia transaccion/outbox. Otro worker publica <code>commerce.inventory-reservation-completed</code>.</li>
+<li>Orders consume el resultado y actualiza el pedido a <code>Confirmed</code> o <code>Rejected</code>.</li>
+</ol>
+<div class="diagram">Cliente --POST /orders--> Orders --commerce.order-placed--> Inventory
+Cliente <--GET /orders/{id}-- Orders <--commerce.inventory-reservation-completed-- Inventory
+Orders DB: pedidos + outbox              Inventory DB: stock + reservas + outbox</div>
+<p>La respuesta inicial del POST es <code>202 Accepted</code>: la reserva es asincrona. Consultar el pedido unos segundos despues para observar el estado final.</p>
+
+<h2>Endpoints</h2>
+<table>
+<tr><th>Metodo y ruta</th><th>Servicio</th><th>Uso / respuesta esperada</th></tr>
+<tr><td><code>POST /orders</code></td><td>Orders</td><td>JSON <code>{"productId":"11111111-1111-1111-1111-111111111111","quantity":2}</code>; devuelve 202 y el pedido pendiente.</td></tr>
+<tr><td><code>GET /orders/{id}</code></td><td>Orders</td><td>Devuelve el estado; 404 si no existe.</td></tr>
+<tr><td><code>GET /orders</code></td><td>Orders</td><td>Lista los pedidos.</td></tr>
+<tr><td><code>GET /inventory</code></td><td>Inventory</td><td>Lista el stock. Al iniciar se crea el producto de demostracion con 100 unidades, si el inventario esta vacio.</td></tr>
+<tr><td><code>GET /health/live</code></td><td>Ambos</td><td>Proceso vivo.</td></tr>
+<tr><td><code>GET /health/ready</code></td><td>Ambos</td><td>Base de datos disponible; no comprueba que el broker este disponible.</td></tr>
+</table>
+<p>Estados serializados: <code>PendingInventory</code>, <code>Confirmed</code> y <code>Rejected</code>. Rechazar por falta de unidades no descuenta inventario.</p>
+
+<h1>3. Arquitectura utilizada</h1>
+<p>Los servicios usan arquitectura hexagonal (puertos y adaptadores): el dominio no depende de ASP.NET, SQLite ni del broker. Los proyectos de aplicacion definen los puertos de persistencia y mensajeria; infraestructura contiene los adaptadores concretos.</p>
+<div class="diagram">BuildingBlocks/Contracts (eventos y nombres de topics/subscriptions)
+                         |
+Orders.Api / Inventory.Api (HTTP, composicion DI, consumidores y workers)
+       |                 |                      |
+       v                 v                      v
+Application -------> Domain            Infrastructure
+casos de uso       reglas de negocio   EF Core / SQLite / Outbox
+       |
+Messaging.Abstractions (IEventBus) <--- Messaging (RabbitMQ / Kafka / Azure SB)</div>
+<table>
+<tr><th>Capa/proyecto</th><th>Contenido</th></tr>
+<tr><td><code>*.Domain</code></td><td>Entidades, estados y reglas de pedido, stock y reserva.</td></tr>
+<tr><td><code>*.Application</code></td><td>Casos de uso y puertos; coordina dominio, repositorios y eventos.</td></tr>
+<tr><td><code>*.Infrastructure</code></td><td>EF Core, SQLite, repositorios y tablas outbox.</td></tr>
+<tr><td><code>*.Api</code></td><td>Endpoints HTTP, registro de dependencias y workers consumidores/publicadores.</td></tr>
+<tr><td><code>Messaging.Abstractions</code> / <code>Messaging</code></td><td>Puerto <code>IEventBus</code> y adaptadores seleccionables con configuracion.</td></tr>
+<tr><td><code>Contracts</code></td><td>Contratos de eventos compartidos.</td></tr>
+</table>
+<h2>Entrega confiable e idempotencia</h2>
+<p>El outbox evita perder un evento si el proceso cae despues de guardar un pedido o reserva pero antes de publicarlo. El worker reintenta los eventos pendientes. La entrega es al menos una vez: Inventory reconoce un pedido ya reservado y no descuenta el stock de nuevo. Orders tambien deja de cambiar el estado una vez que el pedido sale de <code>PendingInventory</code>.</p>
+
+<h1>4. Brokers configurados y seleccion</h1>
+<p>Se implementaron tres adaptadores detras del mismo puerto <code>IEventBus</code>; se elige exactamente uno por servicio con <code>EventBus:Provider</code>. El broker no cambia el dominio ni los casos de uso.</p>
+<table>
+<tr><th>Proveedor</th><th>Configuracion</th><th>Estado/consideraciones</th></tr>
+<tr><td>RabbitMQ</td><td><code>RabbitMQ</code>, <code>RabbitMqConnectionString</code>, exchange configurable (por defecto <code>commerce.events</code>).</td><td>Predeterminado para desarrollo local. Exchanges/colas durables, confirmaciones del publicador, ACK manual y colas de mensajes fallidos. No se pudo comprobar el flujo en un RabbitMQ real en este entorno porque Docker no logro descargar la imagen.</td></tr>
+<tr><td>Apache Kafka</td><td><code>Kafka</code>, <code>KafkaBootstrapServers</code>.</td><td>Adaptador implementado; Kafka no forma parte del Compose local. Crear los topics antes o habilitar autocreacion. Productor/consumidor usan JSON y grupos de consumidores. El adaptador solo configura bootstrap servers: autenticacion SASL/TLS para un Kafka administrado requiere desarrollo adicional.</td></tr>
+<tr><td>Azure Service Bus</td><td><code>AzureServiceBus</code>, <code>AzureServiceBusConnectionString</code>.</td><td>Adaptador implementado; crear topics y subscriptions en Azure antes de arrancar. Requiere Service Bus Standard o Premium, porque el flujo usa topics/subscriptions. Para identidades administradas se debe agregar soporte de Azure Identity al codigo.</td></tr>
+</table>
+<p>Topics del contrato: <code>commerce.order-placed</code> y <code>commerce.inventory-reservation-completed</code>. Subscription/grupo de Inventory: <code>inventory.order-placed</code>. Subscription/grupo de Orders: <code>orders.inventory-results</code>.</p>
+<p><strong>Recomendacion:</strong> RabbitMQ para el ejercicio/local; en Azure, Azure Service Bus Standard es una alternativa gestionada que reduce operacion del broker; Kafka conviene si ya hay una plataforma Kafka y se necesita retencion/replay o alto volumen. La implementacion actual de Kafka no incluye autenticacion del broker administrado.</p>
+
+<h1>5. Configuracion de codigo y entorno</h1>
+<h2>Variables principales</h2>
+<table>
+<tr><th>Clave .NET / variable</th><th>Valores o ejemplo</th><th>Uso</th></tr>
+<tr><td><code>EventBus:Provider</code> / <code>EventBus__Provider</code></td><td><code>RabbitMQ</code>, <code>Kafka</code>, <code>AzureServiceBus</code></td><td>Selecciona el adaptador. No alterar los nombres internos de los topics al cambiar proveedor.</td></tr>
+<tr><td><code>EventBus:RabbitMqConnectionString</code></td><td><code>amqp://usuario:clave@host:5672</code> o <code>amqps://...</code></td><td>URI RabbitMQ completa.</td></tr>
+<tr><td><code>EventBus:KafkaBootstrapServers</code></td><td><code>kafka:9092</code> o <code>broker1:9092,broker2:9092</code></td><td>Direccion del cluster Kafka.</td></tr>
+<tr><td><code>EventBus:AzureServiceBusConnectionString</code></td><td>Cadena de conexion del namespace/topic authorization</td><td>Se valida al seleccionar Azure Service Bus; nunca guardar una credencial real en Git.</td></tr>
+<tr><td><code>EventBus:Exchange</code></td><td><code>commerce.events</code></td><td>Exchange RabbitMQ.</td></tr>
+<tr><td><code>ConnectionStrings:Orders</code> / <code>ConnectionStrings__Orders</code></td><td><code>Data Source=/data/orders.db</code></td><td>SQLite privado de Orders.</td></tr>
+<tr><td><code>ConnectionStrings:Inventory</code> / <code>ConnectionStrings__Inventory</code></td><td><code>Data Source=/data/inventory.db</code></td><td>SQLite privado de Inventory.</td></tr>
+</table>
+<p>ASP.NET Core mapea <code>__</code> de una variable de entorno a <code>:</code> en configuracion. Los defaults de desarrollo estan en <code>EventBusOptions.cs</code>; Compose sobrescribe la URI RabbitMQ para usar las credenciales del contenedor.</p>
+
+<h1>6. Requisitos y prueba local</h1>
+<h2>Herramientas</h2>
+<ul>
+<li>Docker Desktop con Docker Compose v2 e internet/DNS para descargar imagenes base.</li>
+<li>Visual Studio 2022 17.14 y .NET SDK 9.0.300 o superior dentro de la linea 9. La solucion fija SDK 9 en <code>global.json</code>.</li>
+<li>PowerShell para los comandos de ejemplo. Git es opcional para clonar el repositorio.</li>
+</ul>
+<div class="callout"><strong>Advertencia de soporte:</strong> .NET 9 termino soporte el 10 de noviembre de 2026. Se conserva aqui para que el proyecto abra en el Visual Studio 2022 17.14 instalado. Para nube/produccion se recomienda migrar a .NET 10 LTS con Visual Studio 2026 (MSBuild 18) y el runtime .NET 10; los pasos concretos estan en la seccion 11.</div>
+<h2>Levantar todo en Docker Compose</h2>
+<pre>cd C:\ruta\al\repositorio
+dotnet --version
+dotnet test .\CommercePlatform.sln
+docker compose up -d --build
+docker compose ps
+docker compose logs -f orders inventory rabbitmq</pre>
+<p>Espera a que RabbitMQ este healthy y los servicios aparezcan ejecutandose. Orders queda en <code>http://localhost:8081</code>, Inventory en <code>http://localhost:8082</code>, y RabbitMQ Management en <code>http://localhost:15672</code> con usuario <code>commerce</code> y clave <code>local-dev-only</code>. Son credenciales solo locales.</p>
+<h2>Ejecutar el caso de punta a punta (PowerShell)</h2>
+<pre>Invoke-RestMethod http://localhost:8082/inventory
+
+$body = @{
+  productId = "11111111-1111-1111-1111-111111111111"
+  quantity = 2
+} | ConvertTo-Json
+
+$order = Invoke-RestMethod -Method Post `
+  -Uri http://localhost:8081/orders `
+  -ContentType "application/json" -Body $body
+
+# La confirmacion es asincrona: consultar hasta salir del estado pendiente.
+for ($i = 0; $i -lt 15; $i++) {
+  Start-Sleep -Seconds 1
+  $result = Invoke-RestMethod "http://localhost:8081/orders/$($order.id)"
+  if ($result.status -ne "PendingInventory") { break }
+}
+$result</pre>
+<p>Esperado: el GET final devuelve <code>Confirmed</code> y el stock pasa de 100 a 98. Repetir con cantidad superior al disponible: el pedido termina <code>Rejected</code> y el stock no baja.</p>
+<h2>Cerrar y limpiar</h2>
+<pre>docker compose down
+# Borra los datos locales de pedidos e inventario; utilizar solo si se quiere reiniciar la demo:
+docker compose down -v</pre>
+<p><code>docker compose down</code> conserva los volumenes. La opcion <code>-v</code> elimina los datos persistidos del ejercicio.</p>
+
+<h2>Ejecutar los APIs directamente con .NET (opcional)</h2>
+<p>Se necesita un RabbitMQ escuchando en el host, por ejemplo el servicio Compose <code>rabbitmq</code>. En dos terminales PowerShell, configurar por separado los archivos SQLite y la misma URI:</p>
+<pre># Terminal 1: Orders
+$env:EventBus__Provider = "RabbitMQ"
+$env:EventBus__RabbitMqConnectionString = "amqp://commerce:local-dev-only@localhost:5672"
+$env:ConnectionStrings__Orders = "Data Source=orders.local.db"
+$env:ASPNETCORE_URLS = "http://localhost:8081"
+dotnet run --project .\src\Services\Orders\Orders.Api\Orders.Api.csproj
+
+# Terminal 2: Inventory
+$env:EventBus__Provider = "RabbitMQ"
+$env:EventBus__RabbitMqConnectionString = "amqp://commerce:local-dev-only@localhost:5672"
+$env:ConnectionStrings__Inventory = "Data Source=inventory.local.db"
+$env:ASPNETCORE_URLS = "http://localhost:8082"
+dotnet run --project .\src\Services\Inventory\Inventory.Api\Inventory.Api.csproj</pre>
+<p>Para Kafka o Service Bus, reemplazar <code>EventBus__Provider</code> y suministrar la clave y endpoint correspondientes. Sin broker accesible, los APIs pueden responder HTTP pero los outbox quedan sin publicar y el pedido no saldra de pendiente.</p>
+
+<h1>7. Seleccionar otro broker</h1>
+<p>En ambos servicios, usar el mismo proveedor y el mismo contrato. En local se puede establecer las variables de entorno anteriores; en charts se cambia <code>eventBus.provider</code> en los valores de ambos servicios y se inyecta la credencial con Kubernetes Secret.</p>
+<h2>Kafka</h2>
+<ul>
+<li>Aprovisionar el cluster Kafka y resolver su direccion desde los pods. Crear los dos topics listados en la seccion 4 o habilitar auto-create.</li>
+<li>Configurar <code>EventBus__Provider=Kafka</code> y <code>EventBus__KafkaBootstrapServers=kafka:9092</code> (sustituir por la direccion real).</li>
+<li>Consumer groups son los nombres de subscription publicados en el contrato. Offset inicial: earliest; el commit se hace tras procesar cada evento.</li>
+<li>El adapter no lee usuario/clave, SASL ni opciones TLS. No conectarlo a un servicio Kafka publico que los requiera sin implementar primero esas opciones.</li>
+</ul>
+<h2>Azure Service Bus</h2>
+<ul>
+<li>Crear un namespace Service Bus Standard o Premium. Crear topics <code>commerce.order-placed</code> y <code>commerce.inventory-reservation-completed</code>.</li>
+<li>Crear suscripciones <code>inventory.order-placed</code> bajo el primer topic y <code>orders.inventory-results</code> bajo el segundo. La aplicacion no crea recursos de Azure.</li>
+<li>Configurar <code>EventBus:Provider=AzureServiceBus</code> y una cadena de conexion con permisos de envio/recepcion (para prototipo, una politica Manage/Send/Listen restringida al namespace; preferir permisos minimos).</li>
+<li>En produccion, no pasar una clave de namespace amplia a los dos servicios; preferir managed identity y agregar soporte de Azure Identity al adaptador.</li>
+</ul>
+<h2>Seguridad del broker</h2>
+<p>En nube, usar TLS (por ejemplo AMQPS), credenciales distintas por entorno y permisos minimos. No versionar <code>appsettings.*.json</code> con secretos ni incrustar credenciales en Helm inline values, URLs publicas o logs. Los mensajes fallidos de RabbitMQ se envian a colas <code>*.dead</code>; establecer retencion, alertas y un procedimiento de inspeccion/reprocesamiento.</p>
+
+<h1 class="page-break">8. Kubernetes y Helm</h1>
+<h2>Componentes incluidos</h2>
+<p>Hay un chart por servicio: <code>charts/orders</code> y <code>charts/inventory</code>. Cada uno define Deployment, ClusterIP Service y PVC (1 GiB por defecto), probes HTTP, recursos, UID no root y valores por defecto/overrides. Los charts no instalan el broker, ingress, certificados, base de datos administrada ni Argo CD.</p>
+<h2>Pre-requisitos del cluster</h2>
+<ul>
+<li>Cluster Kubernetes accesible (ejemplo: AKS; tambien EKS, GKE u otro). Tener <code>kubectl</code> autenticado con permisos para namespaces, deployments, services, PVC, Secrets y Applications de Argo.</li>
+<li>StorageClass dinamica disponible para provisionar dos PVC. Seleccionar la clase en <code>persistence.storageClassName</code>.</li>
+<li>Broker externo instalado/administrado y accesible por DNS/firewall desde ambos namespaces. Crear topics/subscriptions si el proveedor lo exige.</li>
+<li>Imagenes publicadas y descargables desde cada nodo. Publicarlas en GHCR u otro registry; si son privadas, crear image pull secret.</li>
+<li>Recursos suficientes para ambos pods (requests iniciales: 100m CPU y 128 MiB por servicio).</li>
+</ul>
+<h2>Instalacion manual de charts</h2>
+<pre>kubectl config current-context
+helm lint .\charts\orders
+helm lint .\charts\inventory
+kubectl create namespace commerce
+
+# Para despliegue manual, primero editar values.cloud.yaml con imagen/broker
+helm upgrade --install orders .\charts\orders `
+  --namespace commerce -f .\values.cloud.yaml
+helm upgrade --install inventory .\charts\inventory `
+  --namespace commerce -f .\values.cloud.yaml
+
+kubectl get pods,svc,pvc -n commerce
+kubectl logs -n commerce deploy\orders-orders
+kubectl logs -n commerce deploy\inventory-inventory</pre>
+<p>En release manual los servicios se llaman <code>orders-orders</code> y <code>inventory-inventory</code>. Para pruebas locales desde fuera del cluster:</p>
+<pre>kubectl port-forward -n commerce svc/orders-orders 8081:80
+kubectl port-forward -n commerce svc/inventory-inventory 8082:80</pre>
+<p>En los charts publicados desde Argo, los nombres incorporan el release (<code>commerce-orders-orders</code> y <code>commerce-inventory-inventory</code>); verificar con <code>kubectl get svc -n commerce</code>.</p>
+<div class="callout"><strong>Restriccion importante:</strong> SQLite y PVC son para demo con una replica por servicio. No escalar replicas ni usar almacenamiento de fichero compartido como sustituto de base de datos distribuida. La aplicacion crea tablas con <code>EnsureCreated</code>; no hay migraciones EF Core. Antes de actualizar esquemas con datos reales, crear migraciones y una estrategia de backup/restore. Para produccion, migrar a PostgreSQL u otro motor servidor (incluyendo adaptador EF y migraciones).</div>
+
+<h1>9. Nube y Argo CD (GitOps)</h1>
+<h2>Flujo recomendado</h2>
+<ol>
+<li>Crear un repositorio Git remoto y subir la rama <code>main</code>. Reemplazar <code>YOUR_ORG/YOUR_REPOSITORY</code> por la URL real en ambos archivos <code>argocd/apps/*.yaml</code>.</li>
+<li>En las imagenes de <code>charts/orders/values.yaml</code> y <code>charts/inventory/values.yaml</code>, verificar el owner del registry antes del primer build. El pipeline lo reescribe con el owner GitHub en minusculas y actualiza el tag a SHA del commit.</li>
+<li>Crear broker y credenciales, dos PVC/StorageClass, y namespace <code>commerce</code> (Argo tambien puede crearlo por <code>CreateNamespace=true</code>).</li>
+<li>Instalar Argo CD. El manifiesto de ejemplo sigue el canal estable upstream; en un entorno controlado, pinnear la version/manifest aprobados por el equipo de plataforma.</li>
+</ol>
+<pre>kubectl create namespace argocd
+kubectl apply -n argocd -f `
+  https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+
+# Si el repositorio Git es privado, registrar credenciales en Argo CD
+# (argocd repo add ...); no guardar el token en el repositorio.</pre>
+<ol start="5">
+<li>En GitHub, habilitar Actions y permisos de escritura del GITHUB_TOKEN para Packages y Contents; permitir que el workflow publique GHCR. Hacer publico el paquete o configurar <code>imagePullSecrets</code>.</li>
+<li>Crear el Kubernetes Secret del broker en namespace <code>commerce</code>. No subir su archivo de origen a Git. El Secret debe incluir la variable del proveedor elegido.</li>
+<li>Aplicar las Applications:</li>
+</ol>
+<pre>kubectl apply -f .\argocd\apps\orders.yaml
+kubectl apply -f .\argocd\apps\inventory.yaml
+kubectl get applications -n argocd
+kubectl get pods,svc,pvc -n commerce</pre>
+<p>Las Applications observan rama <code>main</code>, chart correspondiente, auto-sync, prune y self-heal. El repositorio debe tener acceso de lectura para Argo. El pipeline reemplaza la imagen/tags dentro de los valores versionados; los manifiestos de Argo ya no deben fijar otra imagen inline, pues eso sobreescribiria el valor actualizado por CI.</p>
+
+<h2>Secrets de ejemplo (solo la forma, reemplazar los valores)</h2>
+<pre># RabbitMQ
+kubectl -n commerce create secret generic commerce-broker `
+  --from-literal=EventBus__RabbitMqConnectionString='amqps://USER:PASSWORD@BROKER:5671'
+
+# Kafka
+kubectl -n commerce create secret generic commerce-broker `
+  --from-literal=EventBus__KafkaBootstrapServers='BROKER:9092'
+
+# Azure Service Bus
+kubectl -n commerce create secret generic commerce-broker `
+  --from-literal=EventBus__AzureServiceBusConnectionString='Endpoint=sb://...;SharedAccessKeyName=...;SharedAccessKey=...'</pre>
+<p>Aplicar solo el comando del proveedor seleccionado. Ambos charts referencian por defecto <code>existingSecret: commerce-broker</code> en sus Applications de Argo. Kubernetes Secrets no sustituyen un gestor de secretos: habilitar cifrado at-rest/rotacion o integrar Key Vault + External Secrets/Secrets Store CSI. Nunca dejar placeholders, usuario/clave local o connection strings reales en values.yaml.</p>
+<h2>Exposicion HTTP</h2>
+<p>Los Services son ClusterIP (no publicos); no se incluye Ingress/API gateway, DNS ni TLS. Para una prueba temporal, usar <code>kubectl port-forward</code>. Para usuarios remotos, instalar un ingress/gateway con DNS/TLS, controles de acceso, rate limits y monitorizacion. Las APIs no tienen autenticacion/autorizacion: no exponerlas directamente a Internet en produccion.</p>
+
+<h1>10. CI/CD del repositorio</h1>
+<p><code>.github/workflows/ci-cd.yml</code> se activa en pushes a <code>main</code> cuando cambian codigo/tests/Dockerfiles/solution/workflow, o manualmente. El pipeline:</p>
+<ol>
+<li>Restaura, compila y ejecuta pruebas; valida ambos charts con <code>helm lint</code>.</li>
+<li>Construye las dos imagenes y las sube a GHCR con tag igual al SHA del commit.</li>
+<li>Actualiza <code>charts/*/values.yaml</code> con el owner de GitHub en minusculas y la nueva imagen/tag, y hace un commit GitOps.</li>
+<li>Argo CD ve el commit en <code>main</code> y reconcilia el cluster.</li>
+</ol>
+<p>El token de Actions necesita permisos <code>packages: write</code> en el job publisher y <code>contents: write</code> en el job GitOps. Los commits automaticos solo cambian values y no vuelven a disparar el job gracias al filtro <code>paths</code>. Verificar branch default, visibilidad del package, permisos de Actions y acceso de Argo al repo. Las Actions usan tags mayores de mercado (por ejemplo <code>@v4</code>); empresas con controles estrictos deben fijar SHA de cada Action.</p>
+
+<h1>11. Pendientes antes de una nube/produccion</h1>
+<table>
+<tr><th>Tema</th><th>Lo que trae la entrega</th><th>Lo que debe decidir/hacer el equipo</th></tr>
+<tr><td>Version .NET</td><td>Target net9.0 para cargar en el Visual Studio 2022 17.14 de este equipo.</td><td>.NET 9 esta fuera de soporte desde 10-Nov-2026. Para nuevo despliegue, pasar a .NET 10 LTS y usar Visual Studio 2026 / MSBuild 18.</td></tr>
+<tr><td>Datos</td><td>SQLite local y PVC individual; una replica por servicio.</td><td>PostgreSQL administrado, backups, cifrado, EF migrations, secretos/managed identity y pruebas de restauracion.</td></tr>
+<tr><td>Broker</td><td>RabbitMQ local; adaptadores para Kafka y Azure SB compilan y aceptan configuracion.</td><td>Provisionar broker/topology/red/ACL. Probar integracion real. Agregar SASL/TLS al adapter Kafka si proveedor lo requiere; para Azure, preferir identidad administrada.</td></tr>
+<tr><td>Entrada y seguridad</td><td>ClusterIP y endpoints HTTP sin auth.</td><td>Ingress/gateway, TLS, identidad/autorizacion, rate limiting, politicas de red y WAF si corresponde.</td></tr>
+<tr><td>Observabilidad</td><td>Logs .NET, health live/ready y colas DLQ Rabbit.</td><td>Metricas, trazas distribuidas/correlation ID, alertas en outbox, broker, DLQ, DB y pipelines.</td></tr>
+<tr><td>Escalamiento</td><td>Charts fixed replicaCount=1, SQLite local.</td><td>Migrar DB y definir concurrencia/idempotencia/locks/outbox multi-replica antes de escalar.</td></tr>
+<tr><td>Despliegue real</td><td>Charts lint/rendered; manifests Argo de ejemplo.</td><td>No se provisiono un cluster ni se realizo una sincronizacion real. Reemplazar todas las URLs/placeholders y validar en staging.</td></tr>
+</table>
+<h2>Actualizar de .NET 9 a .NET 10 LTS</h2>
+<ol>
+<li>Instalar Visual Studio 2026 con workload ASP.NET y .NET 10 SDK/runtime; la politica de soporte consultada indica soporte LTS de .NET 10 hasta 14-Nov-2028.</li>
+<li>En <code>global.json</code>, elegir SDK 10 instalado; cambiar todos los <code>TargetFramework</code> <code>net9.0</code> a <code>net10.0</code>.</li>
+<li>Actualizar <code>Microsoft.EntityFrameworkCore.Sqlite</code> y <code>Microsoft.Extensions.Options.ConfigurationExtensions</code> a version 10 compatible. Conservar SQLitePCLRaw en version parcheada/no vulnerable.</li>
+<li>Cambiar SDK/ASP.NET base images en ambos Dockerfiles a 10.0 y <code>dotnet-version</code> del workflow a 10.0.x.</li>
+<li>Ejecutar restore, build/test, Helm lint, escaneo de dependencias, reconstruir imagenes y probar el flujo contra servicios reales en entorno de staging antes del rollout.</li>
+</ol>
+<div class="ok"><strong>Limite conocido de esta validacion:</strong> en este equipo se validaron la compilacion .NET 9 con MSBuild de Visual Studio 2022, las cinco pruebas, ambos charts con Helm y arranque HTTP de los APIs. No se pudo completar <code>docker compose up</code> porque el DNS de la sesion no pudo resolver el host de descarga de Docker Hub/CDN. No hay un contexto Kubernetes configurado; no se declaran como probados el broker real, la publicacion GHCR ni el despliegue Argo en nube.</div>
+
+<h1>12. Diagnostico rapido</h1>
+<table>
+<tr><th>Sintoma</th><th>Comprobaciones</th></tr>
+<tr><td>El API devuelve 202 pero sigue PendingInventory.</td><td><code>docker compose ps</code>; <code>docker compose logs orders inventory rabbitmq</code>; verificar EventBus Provider/URI, DNS/firewall, colas, outbox y Dead Letter Queue.</td></tr>
+<tr><td>El contenedor no inicia en cluster.</td><td><code>kubectl describe pod -n commerce</code>; revisar eventos, imagen/tag, Secret, credenciales GHCR, PVC y StorageClass.</td></tr>
+<tr><td>ImagePullBackOff.</td><td>Validar valor <code>image.repository/tag</code> en chart, paquete GHCR disponible y imagePullSecret asociado al Deployment.</td></tr>
+<tr><td>PVC Pending.</td><td>Instalar/configurar CSI/StorageClass; definir <code>persistence.storageClassName</code> del proveedor.</td></tr>
+<tr><td>Argo OutOfSync o no lee repo.</td><td>Comprobar <code>repoURL</code>, <code>targetRevision: main</code>, path <code>charts/orders</code>/<code>charts/inventory</code> y credenciales del repositorio.</td></tr>
+<tr><td>Docker no puede descargar imagenes.</td><td>Verificar acceso a Docker Hub/CDN, proxy corporativo, DNS y <code>docker pull rabbitmq:4-management</code>; reintentar cuando la red permita descargar.</td></tr>
+<tr><td>Visual Studio no carga proyectos.</td><td>Abrir el <code>CommercePlatform.sln</code> desde VS 2022 17.14, comprobar <code>dotnet --version</code> (9.0.x en la revision actual), restaurar NuGet y revisar la ventana Output / Solution.</td></tr>
+</table>
+<h2>Referencias en el repositorio</h2>
+<ul>
+<li><code>README.md</code>: inicio rapido.</li>
+<li><code>docker-compose.yml</code>, <code>Dockerfile.orders</code>, <code>Dockerfile.inventory</code>: entorno local/contenedores.</li>
+<li><code>src/BuildingBlocks/Messaging/EventBusOptions.cs</code>: opciones de broker.</li>
+<li><code>charts/orders</code>, <code>charts/inventory</code>: values/manifiestos Helm.</li>
+<li><code>argocd/apps</code>: Applications de ejemplo.</li>
+<li><code>.github/workflows/ci-cd.yml</code>: CI, construccion de imagenes y commit GitOps.</li>
+</ul>
+<p class="small">Fin de la guia. Antes de desplegar fuera de laboratorio, completar los pendientes de version soportada, persistencia, credenciales, red, autenticacion y observabilidad.</p>
+</body>
+</html>
