@@ -1,0 +1,26 @@
+# Overrides para el entorno PROD (ejemplo para un clúster en la nube).
+# Se aplican encima de values.yaml. No se redefine image.repository ni image.tag.
+
+replicaCount: 1 # Mantener 1 mientras la persistencia sea SQLite; con PostgreSQL se puede escalar
+
+eventBus:
+  provider: RabbitMQ # Cambiar a Kafka o AzureServiceBus si el entorno lo requiere
+
+# En producción la cadena de conexión del broker NUNCA va en values: se lee de un Secret.
+existingSecret: commerce-broker
+
+# Si el paquete de imágenes es privado, crear el secret y referenciarlo aquí.
+imagePullSecrets: []
+
+persistence:
+  enabled: true
+  size: 5Gi
+  storageClassName: "" # Usar la StorageClass del proveedor (por ejemplo premium-rwo en GKE)
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
+    cpu: "1"
+    memory: 1Gi

@@ -1,0 +1,21 @@
+# Overrides para el entorno DEV (clúster local con kind).
+# Se aplican encima de values.yaml. No se redefine image.repository ni image.tag:
+# los actualiza el pipeline de CI en values.yaml en cada commit.
+
+replicaCount: 1 # SQLite exige una sola réplica
+
+# El broker de dev vive dentro del clúster (argocd/apps/rabbitmq.yaml)
+# y sus credenciales están en el Secret "commerce-broker".
+existingSecret: commerce-broker
+
+persistence:
+  enabled: true
+  size: 1Gi
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 128Mi
+  limits:
+    cpu: 300m
+    memory: 384Mi

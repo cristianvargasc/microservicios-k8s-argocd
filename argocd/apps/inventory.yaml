@@ -10,8 +10,10 @@ spec:
     targetRevision: main
     path: charts/inventory
     helm:
-      values: |
-        existingSecret: commerce-broker
+      # Defaults en values.yaml + overrides del entorno en values-dev.yaml
+      # (para otro entorno, cambiar por values-prod.yaml).
+      valueFiles:
+        - values-dev.yaml
   destination:
     server: https://kubernetes.default.svc
     namespace: commerce
